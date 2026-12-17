@@ -1,0 +1,85 @@
+name: Build APK (teste)
+
+on:
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: "28.0.13004108"
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Liberar espaco em disco
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+
+      - name: Instalar ferramentas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison python3 yasm nasm ninja-build autoconf autoconf-archive automake libtool pkg-config
+          wget https://dot.net/v1/dotnet-install.sh -O "$RUNNER_TEMP/dotnet-install.sh"
+          bash "$RUNNER_TEMP/dotnet-install.sh" --channel 8.0
+          echo "$HOME/.dotnet" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: zulu
+
+      - name: Instalar Android SDK e NDK
+        run: |
+          SDK="$RUNNER_TEMP/sdk"
+          mkdir -p "$SDK/cmdline-tools"
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-10406996_latest.zip -O "$RUNNER_TEMP/tools.zip"
+          unzip -q "$RUNNER_TEMP/tools.zip" -d "$SDK/cmdline-tools"
+          mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "cmake;3.31.1" "ndk;$NDK_VERSION"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Recuperar dependencias ja compiladas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-arm64-${{ github.run_id }}
+          restore-keys: vcpkg-arm64-
+
+      - name: Preparar vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh"
+          mkdir -p "$GITHUB_WORKSPACE/.vcpkg-cache"
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+          echo "VCPKG_BINARY_SOURCES=clear;files,$GITHUB_WORKSPACE/.vcpkg-cache,readwrite" >> "$GITHUB_ENV"
+
+      - name: Compilar so para celular (arm64)
+        run: sed -i "s/'arm64-v8a', 'x86_64'/'arm64-v8a'/g" platforms/android/app/build.gradle
+
+      - name: Criar chave de assinatura de teste
+        run: |
+          PASS=$(openssl rand -hex 16)
+          keytool -genkeypair -keystore platforms/android/app/sign.keystore -alias teste \
+            -keyalg RSA -keysize 2048 -validity 10000 -storepass "$PASS" -keypass "$PASS" -dname "CN=Teste"
+          printf 'SIGN_STORE_PASS=%s\nSIGN_KEY_ALIAS=teste\nSIGN_KEY_PASS=%s\n' "$PASS" "$PASS" > platforms/android/app/sign.properties
+
+      - name: Compilar
+        run: bash platforms/android/gradlew -p platforms/android --console=plain --no-daemon assembleRelease
+
+      - name: Guardar dependencias
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-arm64-${{ github.run_id }}
+
+      - name: Publicar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: platforms/android/out/android/app/outputs/apk/release/*.apk
+          if-no-files-found: error
